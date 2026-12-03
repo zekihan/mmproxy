@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -87,8 +88,8 @@ func TestWireHeaders(t *testing.T) {
 }
 
 func TestMixedAndBudget(t *testing.T) {
-	if _, err := readConfig([]string{"-allow-raw-tcp"}, io.Discard); err == nil {
-		t.Fatal("raw without explicit allowlist")
+	if _, err := readConfig([]string{"-allow-raw-tcp", "-allow-unrestricted-peers"}, io.Discard); err == nil {
+		t.Fatal("unrestricted peers enabled raw TCP without an allowlist")
 	}
 	path := filepath.Join(t.TempDir(), "allowed")
 	if err := os.WriteFile(path, []byte("127.0.0.1/32\n"), 0600); err != nil {
@@ -97,6 +98,9 @@ func TestMixedAndBudget(t *testing.T) {
 	cfg, err := readConfig([]string{"-allow-raw-tcp", "-allowed-subnets", path}, io.Discard)
 	if err != nil || !cfg.mixed {
 		t.Fatal(cfg, err)
+	}
+	if _, err := readConfig([]string{"-p", "udp", "-allow-raw-tcp", "-allowed-subnets", path, "-allow-unrestricted-peers"}, io.Discard); err == nil {
+		t.Fatal("unrestricted peers enabled raw mode for UDP")
 	}
 	if !headerCandidate([]byte("P")) || !headerCandidate([]byte("\r\n")) || headerCandidate([]byte("SSH-2.0")) {
 		t.Fatal("detection")
@@ -113,21 +117,70 @@ func TestMixedAndBudget(t *testing.T) {
 }
 
 func TestAddressFlags(t *testing.T) {
+	cfg, err := readConfig([]string{"-l", "localhost:8443", "-4", "localhost:443", "-allow-unrestricted-peers"}, io.Discard)
+	if err != nil || !cfg.front.Addr().IsLoopback() || !cfg.back4.Addr().Is4() {
+		t.Fatal(cfg, err)
+	}
 	path := filepath.Join(t.TempDir(), "empty")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := readConfig([]string{"-l", "localhost:8443", "-4", "localhost:443", "-allowed-subnets", path}, io.Discard)
-	if err != nil || !cfg.front.Addr().IsLoopback() || !cfg.back4.Addr().Is4() || len(cfg.peers) != 0 {
-		t.Fatal(cfg, err)
+	if _, err := readConfig([]string{"-allow-unrestricted-peers", "-allowed-destinations", path}, io.Discard); err == nil {
+		t.Fatal("-allowed-destinations accepted an empty allowlist")
 	}
-	for _, flag := range []string{"-allow-raw-tcp", "-allowed-destinations"} {
-		args := []string{"-allowed-subnets", path, flag}
-		if flag == "-allowed-destinations" {
-			args = append(args, path)
+}
+
+func TestPeerTrustFlags(t *testing.T) {
+	if _, err := readConfig([]string{"-allowed-subnets=", "-allow-unrestricted-peers"}, io.Discard); err == nil {
+		t.Fatal("unrestricted peers accepted a blank allowlist path")
+	}
+	dir := t.TempDir()
+	for name, contents := range map[string]string{
+		"empty": "", "whitespace": " \t\n", "comments": " # trusted peers\n# none\n",
+		"valid": "# trusted peers\n127.0.0.1/32 # local proxy\n", "invalid": "not-a-cidr\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := readConfig(args, io.Discard); err == nil {
-			t.Fatalf("%s accepted an empty allowlist", flag)
+	}
+	for _, protocol := range []string{"tcp", "udp"} {
+		for _, tc := range []struct {
+			name, path, wantError string
+			unrestricted          bool
+		}{
+			{name: "omitted", wantError: "configure -allowed-subnets"},
+			{name: "unrestricted", unrestricted: true},
+			{name: "empty", path: "empty", wantError: "empty peer allowlist"},
+			{name: "whitespace", path: "whitespace", wantError: "empty peer allowlist"},
+			{name: "comment-only-with-opt-in", path: "comments", wantError: "empty peer allowlist", unrestricted: true},
+			{name: "invalid-with-opt-in", path: "invalid", wantError: "-allowed-subnets:", unrestricted: true},
+			{name: "missing-with-opt-in", path: "missing", wantError: "-allowed-subnets:", unrestricted: true},
+			{name: "restricted", path: "valid"},
+			{name: "restricted-with-opt-in", path: "valid", unrestricted: true},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				args := []string{"-p", protocol}
+				if tc.path != "" {
+					args = append(args, "-allowed-subnets", filepath.Join(dir, tc.path))
+				}
+				if tc.unrestricted {
+					args = append(args, "-allow-unrestricted-peers")
+				}
+				cfg, err := readConfig(args, io.Discard)
+				if tc.wantError != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+						t.Fatalf("expected %q error, got %v", tc.wantError, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !permitted(cfg.peers, netip.MustParseAddr("127.0.0.1")) ||
+					permitted(cfg.peers, netip.MustParseAddr("127.0.0.2")) != (tc.path == "") {
+					t.Fatalf("unexpected peer admission for %v", cfg.peers)
+				}
+			})
 		}
 	}
 }
@@ -200,11 +253,19 @@ func TestNamespaceCompatibility(t *testing.T) {
 	}
 	loop4 := netip.MustParseAddrPort("127.0.0.1:0")
 	loop6 := netip.MustParseAddrPort("[::1]:0")
+	allow := filepath.Join(t.TempDir(), "allowed")
+	if err := os.WriteFile(allow, []byte("127.0.0.1/32\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	candidates := map[string]string{"first-party": execPath}
 	if stock := os.Getenv("MMPROXY_TEST_UPSTREAM"); stock != "" {
 		candidates["upstream"] = stock
 	}
 	for name, exe := range candidates {
+		var peerFlags []string
+		if name == "first-party" {
+			peerFlags = []string{"-allowed-subnets", allow}
+		}
 		t.Run(name+"/tcp", func(t *testing.T) {
 			v4, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(loop4))
 			if err != nil {
@@ -217,7 +278,7 @@ func TestNamespaceCompatibility(t *testing.T) {
 			}
 			defer v6.Close()
 			cfg := config{back4: v4.Addr().(*net.TCPAddr).AddrPort(), back6: v6.Addr().(*net.TCPAddr).AddrPort()}
-			front := runProxy(t, "tcp", cfg, exe)
+			front := runProxy(t, "tcp", cfg, exe, peerFlags...)
 			for i := 0; i < 2; i++ {
 				if i == 1 && name == "upstream" {
 					continue
@@ -276,7 +337,7 @@ func TestNamespaceCompatibility(t *testing.T) {
 			}
 			defer backend.Close()
 			cfg := config{back4: netip.MustParseAddrPort("127.0.0.1:1"), back6: netip.MustParseAddrPort("[::1]:1")}
-			front := runProxy(t, "tcp", cfg, exe, "-dynamic-destination", "-listen-transparent")
+			front := runProxy(t, "tcp", cfg, exe, append(peerFlags, "-dynamic-destination", "-listen-transparent")...)
 			client, err := net.DialTCP("tcp4", nil, net.TCPAddrFromAddrPort(front))
 			if err != nil {
 				t.Fatal(err)
@@ -308,7 +369,7 @@ func TestNamespaceCompatibility(t *testing.T) {
 			defer server.Close()
 			target := server.LocalAddr().(*net.UDPAddr).AddrPort()
 			cfg := config{back4: netip.MustParseAddrPort("127.0.0.1:1"), back6: netip.MustParseAddrPort("[::1]:1")}
-			front := runProxy(t, "udp", cfg, exe, "-dynamic-destination", "-listen-transparent")
+			front := runProxy(t, "udp", cfg, exe, append(peerFlags, "-dynamic-destination", "-listen-transparent")...)
 			client, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(front))
 			if err != nil {
 				t.Fatal(err)
@@ -352,7 +413,19 @@ func TestNamespaceCompatibility(t *testing.T) {
 		defer backend.Close()
 		target := backend.LocalAddr().(*net.UDPAddr).AddrPort()
 		cfg := config{back4: target, back6: netip.MustParseAddrPort("[::1]:1")}
-		front := runProxy(t, "udp", cfg, execPath, "-max-connections", "1", "-close-after", "2")
+		front := runProxy(t, "udp", cfg, execPath, "-allowed-subnets", allow, "-allow-unrestricted-peers", "-max-connections", "1", "-close-after", "2")
+		rejected, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}, net.UDPAddrFromAddrPort(front))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rejected.Close()
+		if _, err := rejected.Write(append(bytes.Clone(signature), 0x20, 0, 0, 0, 'x')); err != nil {
+			t.Fatal(err)
+		}
+		_ = backend.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		if _, _, err := backend.ReadFromUDPAddrPort(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("UDP peer outside allowlist was not dropped", err)
+		}
 		client, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(front))
 		if err != nil {
 			t.Fatal(err)
@@ -399,7 +472,7 @@ func TestNamespaceCompatibility(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := config{back4: backend.Addr().(*net.TCPAddr).AddrPort(), back6: netip.MustParseAddrPort("[::1]:1")}
-		front := runProxy(t, "tcp", cfg, execPath, "-allow-raw-tcp", "-allowed-subnets", allow)
+		front := runProxy(t, "tcp", cfg, execPath, "-allow-raw-tcp", "-allowed-subnets", allow, "-allow-unrestricted-peers")
 		rejected, err := net.DialTCP("tcp4", nil, net.TCPAddrFromAddrPort(front))
 		if err != nil {
 			t.Fatal(err)
