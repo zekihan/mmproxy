@@ -39,7 +39,7 @@ jobs:
       smoke-command: |
         container=$(docker run --detach --cap-drop=ALL --cap-add=NET_ADMIN \
           -e MMPROXY_SETUP_ROUTING=true local/publishing-smoke:latest \
-          -listen-transparent -l 127.0.0.1:0)
+          -listen-transparent -l 127.0.0.1:0 -allow-unrestricted-peers)
         trap 'docker rm -f "$container" >/dev/null' EXIT
         test "$(docker inspect --format '{{.Config.User}}' "$container")" = 65532:65532
         for attempt in {1..20}; do

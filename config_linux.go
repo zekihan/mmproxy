@@ -83,6 +83,7 @@ func resolveAddress(value string, family int) (netip.AddrPort, error) {
 func readConfig(args []string, output io.Writer) (config, error) {
 	var cfg config
 	var front, v4, v6, allowed, destinations string
+	var unrestricted, allowedProvided bool
 	var idle int
 	flags := flag.NewFlagSet("mmproxy", flag.ContinueOnError)
 	flags.SetOutput(output)
@@ -90,7 +91,8 @@ func readConfig(args []string, output io.Writer) (config, error) {
 	flags.StringVar(&front, "l", "0.0.0.0:8443", "listen address")
 	flags.StringVar(&v4, "4", "127.0.0.1:443", "IPv4 backend")
 	flags.StringVar(&v6, "6", "[::1]:443", "IPv6 backend")
-	flags.StringVar(&allowed, "allowed-subnets", "", "file of trusted peer CIDRs")
+	flags.StringVar(&allowed, "allowed-subnets", "", "file with at least one trusted peer CIDR (required unless -allow-unrestricted-peers is set)")
+	flags.BoolVar(&unrestricted, "allow-unrestricted-peers", false, "accept any peer when -allowed-subnets is omitted")
 	flags.StringVar(&destinations, "allowed-destinations", "", "optional file of permitted dynamic destination CIDRs")
 	flags.BoolVar(&cfg.dynamic, "dynamic-destination", false, "use the destination in the PROXY header")
 	flags.BoolVar(&cfg.transparent, "listen-transparent", false, "use a transparent listener socket")
@@ -130,8 +132,23 @@ func readConfig(args []string, output io.Writer) (config, error) {
 	if cfg.back6, err = resolveAddress(v6, 6); err != nil {
 		return cfg, fmt.Errorf("-6: %w", err)
 	}
-	if cfg.peers, err = readPrefixes(allowed); err != nil {
-		return cfg, err
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "allowed-subnets" {
+			allowedProvided = true
+		}
+	})
+	if allowedProvided {
+		if allowed == "" {
+			return cfg, errors.New("-allowed-subnets requires a file path")
+		}
+		if cfg.peers, err = readPrefixes(allowed); err != nil {
+			return cfg, fmt.Errorf("-allowed-subnets: %w", err)
+		}
+		if len(cfg.peers) == 0 {
+			return cfg, fmt.Errorf("empty peer allowlist: %s", allowed)
+		}
+	} else if !unrestricted {
+		return cfg, errors.New("configure -allowed-subnets or explicitly set -allow-unrestricted-peers")
 	}
 	if cfg.destinations, err = readPrefixes(destinations); err != nil {
 		return cfg, err
