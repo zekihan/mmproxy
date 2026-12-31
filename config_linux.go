@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -65,13 +66,13 @@ func resolveAddress(value string, family int) (netip.AddrPort, error) {
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	addresses, err := net.LookupIP(host)
+	addresses, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	for _, address := range addresses {
-		if addr, ok := netip.AddrFromSlice(address); ok {
-			addr = addr.Unmap()
+		if addr, ok := netip.AddrFromSlice(address.IP); ok {
+			addr = addr.WithZone(address.Zone).Unmap()
 			if family == 0 || family == 4 && addr.Is4() || family == 6 && addr.Is6() {
 				return netip.AddrPortFrom(addr, uint16(number)), nil
 			}

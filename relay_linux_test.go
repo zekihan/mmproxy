@@ -130,6 +130,18 @@ func TestAddressFlags(t *testing.T) {
 	}
 }
 
+func TestScopedAddressFlags(t *testing.T) {
+	front := netip.MustParseAddrPort("[fe80::1%front0]:8443")
+	back := netip.MustParseAddrPort("[fe80::2%back0]:443")
+	cfg, err := readConfig([]string{"-l", front.String(), "-6", back.String(), "-allow-unrestricted-peers"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.front != front || cfg.back6 != back {
+		t.Fatalf("got listener %s and backend %s, want %s and %s", cfg.front, cfg.back6, front, back)
+	}
+}
+
 func TestPeerTrustFlags(t *testing.T) {
 	if _, err := readConfig([]string{"-allowed-subnets=", "-allow-unrestricted-peers"}, io.Discard); err == nil {
 		t.Fatal("unrestricted peers accepted a blank allowlist path")
