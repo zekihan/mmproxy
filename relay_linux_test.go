@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -113,6 +114,12 @@ func TestMixedAndBudget(t *testing.T) {
 	l.depart(2)
 	if !l.admit(1) {
 		t.Fatal("released capacity was lost")
+	}
+}
+
+func TestListenerBudgetOverflow(t *testing.T) {
+	if _, err := newLimits(config{workers: math.MaxInt}); err == nil {
+		t.Fatal("accepted more listeners than the descriptor limit permits")
 	}
 }
 

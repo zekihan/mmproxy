@@ -202,10 +202,11 @@ func newLimits(cfg config) (*limits, error) {
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
 		return nil, err
 	}
-	maximum := int64(min(limit.Cur, uint64(1<<31-1))) - int64(cfg.workers)*2 - 32
-	if maximum < 2 {
+	maximum := int64(min(limit.Cur, uint64(1<<31-1))) - 32
+	if int64(cfg.workers) >= maximum/2 {
 		return nil, errors.New("descriptor limit is too low for configured listeners")
 	}
+	maximum -= int64(cfg.workers) * 2
 	sessions := maximum / 2
 	if cfg.maxSessions > 0 {
 		sessions = min(sessions, cfg.maxSessions)
