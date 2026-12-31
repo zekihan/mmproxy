@@ -84,7 +84,7 @@ func resolveAddress(value string, family int) (netip.AddrPort, error) {
 func readConfig(args []string, output io.Writer) (config, error) {
 	var cfg config
 	var front, v4, v6, allowed, destinations string
-	var unrestricted, allowedProvided bool
+	var unrestricted, allowedProvided, destinationsProvided bool
 	var idle int
 	flags := flag.NewFlagSet("mmproxy", flag.ContinueOnError)
 	flags.SetOutput(output)
@@ -134,8 +134,11 @@ func readConfig(args []string, output io.Writer) (config, error) {
 		return cfg, fmt.Errorf("-6: %w", err)
 	}
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "allowed-subnets" {
+		switch f.Name {
+		case "allowed-subnets":
 			allowedProvided = true
+		case "allowed-destinations":
+			destinationsProvided = true
 		}
 	})
 	if allowedProvided {
@@ -151,11 +154,16 @@ func readConfig(args []string, output io.Writer) (config, error) {
 	} else if !unrestricted {
 		return cfg, errors.New("configure -allowed-subnets or explicitly set -allow-unrestricted-peers")
 	}
-	if cfg.destinations, err = readPrefixes(destinations); err != nil {
-		return cfg, err
-	}
-	if destinations != "" && len(cfg.destinations) == 0 {
-		return cfg, fmt.Errorf("empty destination allowlist: %s", destinations)
+	if destinationsProvided {
+		if destinations == "" {
+			return cfg, errors.New("-allowed-destinations requires a file path")
+		}
+		if cfg.destinations, err = readPrefixes(destinations); err != nil {
+			return cfg, err
+		}
+		if len(cfg.destinations) == 0 {
+			return cfg, fmt.Errorf("empty destination allowlist: %s", destinations)
+		}
 	}
 	if cfg.mixed && (cfg.protocol != "tcp" || len(cfg.peers) == 0) {
 		return cfg, errors.New("-allow-raw-tcp needs a nonempty -allowed-subnets file and TCP")

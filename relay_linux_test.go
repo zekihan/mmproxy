@@ -137,6 +137,24 @@ func TestAddressFlags(t *testing.T) {
 	}
 }
 
+func TestDestinationAllowlistPath(t *testing.T) {
+	args := []string{"-dynamic-destination", "-allow-unrestricted-peers"}
+	if _, err := readConfig(args, io.Discard); err != nil {
+		t.Fatalf("omitted destination list: %v", err)
+	}
+	if _, err := readConfig(append(args, "-allowed-destinations="), io.Discard); err == nil || !strings.Contains(err.Error(), "-allowed-destinations") {
+		t.Fatalf("expected a destination file path error, got %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "destinations")
+	if err := os.WriteFile(path, []byte("192.0.2.0/24\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfig(append(args, "-allowed-destinations", path), io.Discard)
+	if err != nil || len(cfg.destinations) != 1 || cfg.destinations[0] != netip.MustParsePrefix("192.0.2.0/24") {
+		t.Fatal(cfg.destinations, err)
+	}
+}
+
 func TestScopedAddressFlags(t *testing.T) {
 	front := netip.MustParseAddrPort("[fe80::1%front0]:8443")
 	back := netip.MustParseAddrPort("[fe80::2%back0]:443")
