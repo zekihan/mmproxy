@@ -203,6 +203,7 @@ func (cfg config) target(peer, source, destination netip.AddrPort) (netip.AddrPo
 type limits struct {
 	fdUsed, sessions  atomic.Int64
 	fdMax, sessionMax int64
+	pools             []pipePool
 }
 
 func newLimits(cfg config) (*limits, error) {
@@ -236,6 +237,15 @@ func (l *limits) admit(fd int64) bool {
 		return false
 	}
 	if !reserve(&l.fdUsed, fd, l.fdMax) {
+		if fd == 2 {
+			// Transfer an idle pipe's two reserved descriptors to this TCP session.
+			for _, pool := range l.pools {
+				if p, ok := pool.take(); ok {
+					p.close()
+					return true
+				}
+			}
+		}
 		l.sessions.Add(-1)
 		return false
 	}

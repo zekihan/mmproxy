@@ -123,6 +123,45 @@ func TestListenerBudgetOverflow(t *testing.T) {
 	}
 }
 
+func TestAdmissionReclaimsIdlePipe(t *testing.T) {
+	l := &limits{sessionMax: 2, fdMax: 4}
+	l.newPipePool() // The accepting worker has no cached pipe of its own.
+	w := worker{limits: l, listener: -1, poller: -1, pipes: l.newPipePool()}
+	defer w.close()
+	if !l.admit(2) {
+		t.Fatal("initial admission failed")
+	}
+	p, err := w.getPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := direction{pipe: p}
+	defer w.putPipe(&flow)
+	if l.admit(2) {
+		t.Fatal("admission displaced a pipe in use")
+	}
+	w.putPipe(&flow)
+	if len(w.pipes) != 1 || l.fdUsed.Load() != 4 {
+		t.Fatal("empty pipe was not cached against the descriptor budget")
+	}
+	if !l.admit(2) {
+		t.Fatal("an idle pipe blocked admission below the session limit")
+	}
+	if len(w.pipes) != 0 || l.fdUsed.Load() != 4 {
+		t.Fatal("pipe reservation was not transferred to the new session")
+	}
+	for _, fd := range p {
+		if err := syscall.Fstat(fd, &syscall.Stat_t{}); err != syscall.EBADF {
+			t.Fatalf("expected reclaimed pipe descriptor %d to be closed, got %v", fd, err)
+		}
+	}
+	l.depart(2)
+	l.depart(2)
+	if l.fdUsed.Load() != 0 || l.sessions.Load() != 0 {
+		t.Fatal("descriptor or session budget was not released")
+	}
+}
+
 func TestAddressFlags(t *testing.T) {
 	cfg, err := readConfig([]string{"-l", "localhost:8443", "-4", "localhost:443", "-allow-unrestricted-peers"}, io.Discard)
 	if err != nil || !cfg.front.Addr().IsLoopback() || !cfg.back4.Addr().Is4() {

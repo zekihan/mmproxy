@@ -35,6 +35,30 @@ const (
 )
 
 type pipe [2]int
+
+func (p pipe) close() {
+	_ = syscall.Close(p[0])
+	_ = syscall.Close(p[1])
+}
+
+type pipePool chan pipe
+
+// Register each worker's pool before any workers start accepting sessions.
+func (l *limits) newPipePool() pipePool {
+	pool := make(pipePool, pipeLimit)
+	l.pools = append(l.pools, pool)
+	return pool
+}
+
+func (pool pipePool) take() (pipe, bool) {
+	select {
+	case p := <-pool:
+		return p, true
+	default:
+		return pipe{}, false
+	}
+}
+
 type direction struct {
 	pipe    pipe
 	pending int
@@ -89,7 +113,7 @@ type worker struct {
 	sessions                    map[uint64]*session
 	headers, dialing, detection queue[timer]
 	ready                       queue[uint64]
-	pipes                       []pipe
+	pipes                       pipePool
 	acceptResume                time.Time
 }
 
@@ -98,9 +122,7 @@ func (w *worker) watch(op, fd int, token uint64, events uint32) error {
 }
 
 func (w *worker) getPipe() (pipe, error) {
-	if n := len(w.pipes); n > 0 {
-		p := w.pipes[n-1]
-		w.pipes = w.pipes[:n-1]
+	if p, ok := w.pipes.take(); ok {
 		return p, nil
 	}
 	if !reserve(&w.limits.fdUsed, 2, w.limits.fdMax) {
@@ -119,14 +141,17 @@ func (w *worker) putPipe(flow *direction) {
 	if flow.pipe[0] < 0 {
 		return
 	}
-	if flow.pending == 0 && len(w.pipes) < pipeLimit {
-		w.pipes = append(w.pipes, flow.pipe)
-	} else {
-		_ = syscall.Close(flow.pipe[0])
-		_ = syscall.Close(flow.pipe[1])
-		w.limits.fdUsed.Add(-2)
-	}
+	p := flow.pipe
 	flow.pipe = pipe{-1, -1}
+	if flow.pending == 0 {
+		select {
+		case w.pipes <- p:
+			return
+		default:
+		}
+	}
+	p.close()
+	w.limits.fdUsed.Add(-2)
 }
 
 func (w *worker) destroy(id uint64, conn *session) {
@@ -689,7 +714,7 @@ func newWorker(cfg config, limits *limits) (*worker, error) {
 		syscall.Close(poller)
 		return nil, err
 	}
-	w := &worker{poller: poller, listener: listener, sessions: make(map[uint64]*session), cfg: cfg, limits: limits}
+	w := &worker{poller: poller, listener: listener, sessions: make(map[uint64]*session), cfg: cfg, limits: limits, pipes: limits.newPipePool()}
 	return w, w.watch(syscall.EPOLL_CTL_ADD, listener, 0, syscall.EPOLLIN)
 }
 
@@ -697,9 +722,8 @@ func (w *worker) close() {
 	for id, conn := range w.sessions {
 		w.destroy(id, conn)
 	}
-	for _, p := range w.pipes {
-		syscall.Close(p[0])
-		syscall.Close(p[1])
+	for p, ok := w.pipes.take(); ok; p, ok = w.pipes.take() {
+		p.close()
 		w.limits.fdUsed.Add(-2)
 	}
 	if w.listener >= 0 {
