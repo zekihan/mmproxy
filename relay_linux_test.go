@@ -162,6 +162,43 @@ func TestAdmissionReclaimsIdlePipe(t *testing.T) {
 	}
 }
 
+func TestCoincidentRawAndHeaderDeadlines(t *testing.T) {
+	var front pipe
+	if err := syscall.Pipe2(front[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(front[1]) }()
+	conn := &session{
+		front: front[0], back: -1, buffer: make([]byte, headerSize),
+		upload: direction{pipe: pipe{-1, -1}}, download: direction{pipe: pipe{-1, -1}},
+	}
+	w := worker{
+		listener: -1, poller: -1, cfg: config{mixed: true},
+		sessions: map[uint64]*session{1: conn}, limits: &limits{sessionMax: 1, fdMax: 2},
+	}
+	defer w.close()
+	if !w.limits.admit(2) {
+		t.Fatal("initial admission failed")
+	}
+	deadline := time.Now()
+	w.headers.push(timer{1, deadline})
+	w.detection.push(timer{1, deadline})
+	if wait := w.processTimers(deadline.Add(-time.Millisecond)); wait != 1 {
+		t.Fatalf("wait before detection = %d ms, want 1", wait)
+	}
+	// A partial prefix makes the detection read observable without starting a backend dial.
+	if _, err := syscall.Write(front[1], []byte("P")); err != nil {
+		t.Fatal(err)
+	}
+	w.processTimers(deadline)
+	if conn.used != 1 {
+		t.Fatal("the header deadline closed the session before raw detection ran")
+	}
+	if len(w.sessions) != 0 || w.limits.sessions.Load() != 0 {
+		t.Fatal("incomplete prefix survived the header deadline")
+	}
+}
+
 func TestAddressFlags(t *testing.T) {
 	cfg, err := readConfig([]string{"-l", "localhost:8443", "-4", "localhost:443", "-allow-unrestricted-peers"}, io.Discard)
 	if err != nil || !cfg.front.Addr().IsLoopback() || !cfg.back4.Addr().Is4() {

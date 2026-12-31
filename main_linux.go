@@ -590,6 +590,18 @@ func (w *worker) detectRaw(now time.Time) int {
 	return -1
 }
 
+func (w *worker) processTimers(now time.Time) int {
+	// A silent peer is eligible for raw TCP even when the two deadlines coincide.
+	timeout := w.detectRaw(now)
+	if next := w.expire(&w.headers, header, now); next >= 0 && (timeout < 0 || next < timeout) {
+		timeout = next
+	}
+	if next := w.expire(&w.dialing, connecting, now); next >= 0 && (timeout < 0 || next < timeout) {
+		timeout = next
+	}
+	return timeout
+}
+
 func (w *worker) run(done <-chan struct{}) error {
 	events := make([]syscall.EpollEvent, 64)
 	var drainUntil time.Time
@@ -609,13 +621,7 @@ func (w *worker) run(done <-chan struct{}) error {
 		default:
 		}
 		now := time.Now()
-		timeout := w.expire(&w.headers, header, now)
-		if next := w.expire(&w.dialing, connecting, now); next >= 0 && (timeout < 0 || next < timeout) {
-			timeout = next
-		}
-		if next := w.detectRaw(now); next >= 0 && (timeout < 0 || next < timeout) {
-			timeout = next
-		}
+		timeout := w.processTimers(now)
 		if !w.acceptResume.IsZero() {
 			if next := w.acceptResume.Sub(now); next > 0 {
 				rounded := int((next + time.Millisecond - 1) / time.Millisecond)
