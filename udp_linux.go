@@ -38,9 +38,21 @@ func (w *udpWorker) remove(id uint64) {
 	}
 }
 
+func (w *udpWorker) activeFlow(id uint64, now time.Time) *udpFlow {
+	flow := w.flows[id]
+	// A zero timeout keeps the existing sweep-only lifetime.
+	if flow != nil && w.cfg.udpIdle > 0 && now.Sub(flow.touched) >= w.cfg.udpIdle {
+		w.remove(id)
+		return nil
+	}
+	return flow
+}
+
 func (w *udpWorker) getFlow(key flowKey, raw syscall.Sockaddr, now time.Time) (*udpFlow, error) {
 	if id := w.ids[key]; id != 0 {
-		return w.flows[id], nil
+		if flow := w.activeFlow(id, now); flow != nil {
+			return flow, nil
+		}
 	}
 	if !w.limits.admit(1) {
 		return nil, syscall.EMFILE
@@ -111,7 +123,7 @@ func (w *udpWorker) receive(buffer []byte) {
 }
 
 func (w *udpWorker) reply(id uint64, buffer []byte) {
-	flow := w.flows[id]
+	flow := w.activeFlow(id, time.Now())
 	if flow == nil {
 		return
 	}
