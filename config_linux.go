@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -65,13 +66,13 @@ func resolveAddress(value string, family int) (netip.AddrPort, error) {
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	addresses, err := net.LookupIP(host)
+	addresses, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	for _, address := range addresses {
-		if addr, ok := netip.AddrFromSlice(address); ok {
-			addr = addr.Unmap()
+		if addr, ok := netip.AddrFromSlice(address.IP); ok {
+			addr = addr.WithZone(address.Zone).Unmap()
 			if family == 0 || family == 4 && addr.Is4() || family == 6 && addr.Is6() {
 				return netip.AddrPortFrom(addr, uint16(number)), nil
 			}
@@ -83,7 +84,7 @@ func resolveAddress(value string, family int) (netip.AddrPort, error) {
 func readConfig(args []string, output io.Writer) (config, error) {
 	var cfg config
 	var front, v4, v6, allowed, destinations string
-	var unrestricted, allowedProvided bool
+	var unrestricted, allowedProvided, destinationsProvided bool
 	var idle int
 	flags := flag.NewFlagSet("mmproxy", flag.ContinueOnError)
 	flags.SetOutput(output)
@@ -133,8 +134,11 @@ func readConfig(args []string, output io.Writer) (config, error) {
 		return cfg, fmt.Errorf("-6: %w", err)
 	}
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "allowed-subnets" {
+		switch f.Name {
+		case "allowed-subnets":
 			allowedProvided = true
+		case "allowed-destinations":
+			destinationsProvided = true
 		}
 	})
 	if allowedProvided {
@@ -150,11 +154,16 @@ func readConfig(args []string, output io.Writer) (config, error) {
 	} else if !unrestricted {
 		return cfg, errors.New("configure -allowed-subnets or explicitly set -allow-unrestricted-peers")
 	}
-	if cfg.destinations, err = readPrefixes(destinations); err != nil {
-		return cfg, err
-	}
-	if destinations != "" && len(cfg.destinations) == 0 {
-		return cfg, fmt.Errorf("empty destination allowlist: %s", destinations)
+	if destinationsProvided {
+		if destinations == "" {
+			return cfg, errors.New("-allowed-destinations requires a file path")
+		}
+		if cfg.destinations, err = readPrefixes(destinations); err != nil {
+			return cfg, err
+		}
+		if len(cfg.destinations) == 0 {
+			return cfg, fmt.Errorf("empty destination allowlist: %s", destinations)
+		}
 	}
 	if cfg.mixed && (cfg.protocol != "tcp" || len(cfg.peers) == 0) {
 		return cfg, errors.New("-allow-raw-tcp needs a nonempty -allowed-subnets file and TCP")
@@ -194,6 +203,7 @@ func (cfg config) target(peer, source, destination netip.AddrPort) (netip.AddrPo
 type limits struct {
 	fdUsed, sessions  atomic.Int64
 	fdMax, sessionMax int64
+	pools             []pipePool
 }
 
 func newLimits(cfg config) (*limits, error) {
@@ -201,10 +211,11 @@ func newLimits(cfg config) (*limits, error) {
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
 		return nil, err
 	}
-	maximum := int64(min(limit.Cur, uint64(1<<31-1))) - int64(cfg.workers)*2 - 32
-	if maximum < 2 {
+	maximum := int64(min(limit.Cur, uint64(1<<31-1))) - 32
+	if int64(cfg.workers) >= maximum/2 {
 		return nil, errors.New("descriptor limit is too low for configured listeners")
 	}
+	maximum -= int64(cfg.workers) * 2
 	sessions := maximum / 2
 	if cfg.maxSessions > 0 {
 		sessions = min(sessions, cfg.maxSessions)
@@ -226,6 +237,15 @@ func (l *limits) admit(fd int64) bool {
 		return false
 	}
 	if !reserve(&l.fdUsed, fd, l.fdMax) {
+		if fd == 2 {
+			// Transfer an idle pipe's two reserved descriptors to this TCP session.
+			for _, pool := range l.pools {
+				if p, ok := pool.take(); ok {
+					p.close()
+					return true
+				}
+			}
+		}
 		l.sessions.Add(-1)
 		return false
 	}

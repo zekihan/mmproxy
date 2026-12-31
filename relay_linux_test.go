@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -116,6 +117,130 @@ func TestMixedAndBudget(t *testing.T) {
 	}
 }
 
+func TestListenerBudgetOverflow(t *testing.T) {
+	if _, err := newLimits(config{workers: math.MaxInt}); err == nil {
+		t.Fatal("accepted more listeners than the descriptor limit permits")
+	}
+}
+
+func TestAdmissionReclaimsIdlePipe(t *testing.T) {
+	l := &limits{sessionMax: 2, fdMax: 4}
+	l.newPipePool() // The accepting worker has no cached pipe of its own.
+	w := worker{limits: l, listener: -1, poller: -1, pipes: l.newPipePool()}
+	defer w.close()
+	if !l.admit(2) {
+		t.Fatal("initial admission failed")
+	}
+	p, err := w.getPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := direction{pipe: p}
+	defer w.putPipe(&flow)
+	if l.admit(2) {
+		t.Fatal("admission displaced a pipe in use")
+	}
+	w.putPipe(&flow)
+	if len(w.pipes) != 1 || l.fdUsed.Load() != 4 {
+		t.Fatal("empty pipe was not cached against the descriptor budget")
+	}
+	if !l.admit(2) {
+		t.Fatal("an idle pipe blocked admission below the session limit")
+	}
+	if len(w.pipes) != 0 || l.fdUsed.Load() != 4 {
+		t.Fatal("pipe reservation was not transferred to the new session")
+	}
+	for _, fd := range p {
+		if err := syscall.Fstat(fd, &syscall.Stat_t{}); err != syscall.EBADF {
+			t.Fatalf("expected reclaimed pipe descriptor %d to be closed, got %v", fd, err)
+		}
+	}
+	l.depart(2)
+	l.depart(2)
+	if l.fdUsed.Load() != 0 || l.sessions.Load() != 0 {
+		t.Fatal("descriptor or session budget was not released")
+	}
+}
+
+func TestCoincidentRawAndHeaderDeadlines(t *testing.T) {
+	var front pipe
+	if err := syscall.Pipe2(front[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(front[1]) }()
+	conn := &session{
+		front: front[0], back: -1, buffer: make([]byte, headerSize),
+		upload: direction{pipe: pipe{-1, -1}}, download: direction{pipe: pipe{-1, -1}},
+	}
+	w := worker{
+		listener: -1, poller: -1, cfg: config{mixed: true},
+		sessions: map[uint64]*session{1: conn}, limits: &limits{sessionMax: 1, fdMax: 2},
+	}
+	defer w.close()
+	if !w.limits.admit(2) {
+		t.Fatal("initial admission failed")
+	}
+	deadline := time.Now()
+	w.headers.push(timer{1, deadline})
+	w.detection.push(timer{1, deadline})
+	if wait := w.processTimers(deadline.Add(-time.Millisecond)); wait != 1 {
+		t.Fatalf("wait before detection = %d ms, want 1", wait)
+	}
+	// A partial prefix makes the detection read observable without starting a backend dial.
+	if _, err := syscall.Write(front[1], []byte("P")); err != nil {
+		t.Fatal(err)
+	}
+	w.processTimers(deadline)
+	if conn.used != 1 {
+		t.Fatal("the header deadline closed the session before raw detection ran")
+	}
+	if len(w.sessions) != 0 || w.limits.sessions.Load() != 0 {
+		t.Fatal("incomplete prefix survived the header deadline")
+	}
+}
+
+func TestUDPIdleExpiryBetweenSweeps(t *testing.T) {
+	for _, event := range []string{"lookup", "reply"} {
+		t.Run(event, func(t *testing.T) {
+			var fds pipe
+			if err := syscall.Pipe2(fds[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = syscall.Close(fds[1]) }()
+			key := flowKey{peer: netip.MustParseAddrPort("192.0.2.1:443")}
+			now := time.Now()
+			flow := &udpFlow{key: key, fd: fds[0], touched: now}
+			w := udpWorker{
+				cfg: config{udpIdle: time.Second}, limits: &limits{sessionMax: 1, fdMax: 1},
+				ids: map[flowKey]uint64{key: 1}, flows: map[uint64]*udpFlow{1: flow},
+			}
+			defer w.remove(1)
+			if !w.limits.admit(1) {
+				t.Fatal("initial admission failed")
+			}
+			// A cache miss must stop at admission without opening a socket.
+			w.limits.sessionMax = 0
+			if got, err := w.getFlow(key, nil, now); got != flow || err != nil {
+				t.Fatal("lost active flow", err)
+			}
+			flow.touched = now.Add(-w.cfg.udpIdle)
+			if event == "lookup" {
+				if got, err := w.getFlow(key, nil, now); got != nil || err != syscall.EMFILE {
+					t.Fatalf("expected a new admission at idle expiry, reused=%t err=%v", got == flow, err)
+				}
+			} else {
+				w.reply(1, make([]byte, 1))
+			}
+			if len(w.ids) != 0 || len(w.flows) != 0 || w.limits.sessions.Load() != 0 || w.limits.fdUsed.Load() != 0 {
+				t.Fatal("expired flow retained its lookup or admission slot")
+			}
+			if err := syscall.Fstat(fds[0], &syscall.Stat_t{}); err != syscall.EBADF {
+				t.Fatalf("expected expired flow descriptor to be closed, got %v", err)
+			}
+		})
+	}
+}
+
 func TestAddressFlags(t *testing.T) {
 	cfg, err := readConfig([]string{"-l", "localhost:8443", "-4", "localhost:443", "-allow-unrestricted-peers"}, io.Discard)
 	if err != nil || !cfg.front.Addr().IsLoopback() || !cfg.back4.Addr().Is4() {
@@ -127,6 +252,36 @@ func TestAddressFlags(t *testing.T) {
 	}
 	if _, err := readConfig([]string{"-allow-unrestricted-peers", "-allowed-destinations", path}, io.Discard); err == nil {
 		t.Fatal("-allowed-destinations accepted an empty allowlist")
+	}
+}
+
+func TestDestinationAllowlistPath(t *testing.T) {
+	args := []string{"-dynamic-destination", "-allow-unrestricted-peers"}
+	if _, err := readConfig(args, io.Discard); err != nil {
+		t.Fatalf("omitted destination list: %v", err)
+	}
+	if _, err := readConfig(append(args, "-allowed-destinations="), io.Discard); err == nil || !strings.Contains(err.Error(), "-allowed-destinations") {
+		t.Fatalf("expected a destination file path error, got %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "destinations")
+	if err := os.WriteFile(path, []byte("192.0.2.0/24\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfig(append(args, "-allowed-destinations", path), io.Discard)
+	if err != nil || len(cfg.destinations) != 1 || cfg.destinations[0] != netip.MustParsePrefix("192.0.2.0/24") {
+		t.Fatal(cfg.destinations, err)
+	}
+}
+
+func TestScopedAddressFlags(t *testing.T) {
+	front := netip.MustParseAddrPort("[fe80::1%front0]:8443")
+	back := netip.MustParseAddrPort("[fe80::2%back0]:443")
+	cfg, err := readConfig([]string{"-l", front.String(), "-6", back.String(), "-allow-unrestricted-peers"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.front != front || cfg.back6 != back {
+		t.Fatalf("got listener %s and backend %s, want %s and %s", cfg.front, cfg.back6, front, back)
 	}
 }
 
